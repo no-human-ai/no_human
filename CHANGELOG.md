@@ -6,6 +6,37 @@ All notable changes to no_human. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- **A grill "done" response with null/empty acceptance criteria now warns
+  instead of proceeding silently.** `parse_grill_response` and the
+  force-finish branch in `grill_step` both route through one
+  `_resolve_criteria` helper: the result is still `[]` (inventing a
+  criterion would fabricate a spec no human approved), but a WARNING now
+  names the task so the UNGRADABLE state is visible, matching the posture
+  issue #511 established for the issue-URL intake path.
+- **An already-satisfied review PASS now stamps the commit it judged onto the
+  attempt row**, not just onto `review_history`. Previously the attempt row
+  was left with `review_passed=1, commit_sha=NULL`, so consumers keyed on
+  the attempts table (the no-changes landing path, and the
+  `tested_commit_sha` that `nh approve` passes to the merge) saw no reviewed
+  commit. An unresolvable head still stamps nothing, so the merge gate keeps
+  refusing it in that case. This covers every review-only PASS that reaches
+  the already-satisfied path, including a recovery round woken after a
+  TRANSIENT_INFRA park; a resumed head carrying an unjudged diff is routed
+  by `_route_unjudged_head` through the normal commit path, which already
+  stamped `commit_sha` (unchanged).
+
+### Added
+- **`nh changelog-check` lists commits missing a CHANGELOG.md touch.**
+  Defaults to the range since the newest tag; prints sha and subject for
+  every commit that changes a user-visible surface (shipped source, the
+  desktop app, the web board, user-facing docs) and does not itself touch
+  `CHANGELOG.md`, and exits non-zero when that list is non-empty. `nh
+  approve --landed` now prints a non-blocking pointer to it when the landed
+  commit is such a gap, only in a repo whose landed tree has both a
+  `CHANGELOG.md` and the `src/no_human` layout the surface list describes;
+  any other target repo, including one with no CHANGELOG.md, gets no note.
+
 ## [0.2.4] - 2026-09-17
 
 ### Added
@@ -49,6 +80,13 @@ All notable changes to no_human. The format follows
   symbols it had already decided when the budget runs out. Still advisory, and
   every failure still resolves toward silence rather than toward an accusation.
 ### Fixed
+- **The repro gate no longer hands a JS/TS repro test to pytest.** In a repo
+  whose profile is Python or declares no ecosystem, a non-`.py` manifest
+  entry used to reach `pytest`, which reported "no tests ran" — an error
+  verdict that named nothing a coder could act on. The gate now refuses that
+  entry before invoking pytest at all, naming the offending file(s) and their
+  extension and stating that no per-file runner is configured, instead of
+  surfacing pytest's own message (428).
 - **`latest-mac.yml` named a dmg that no release ever published.**
   `desktop/electron-builder.config.cjs`'s `mac.target` included `dmg`
   alongside `dir`/`zip`, so electron-builder's own dmg target ran during

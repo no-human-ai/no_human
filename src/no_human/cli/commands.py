@@ -2446,7 +2446,7 @@ def task_cancel(task_id, reason):
                 # a re-labelling, recorded the same way `nh approve --landed`
                 # records an assertion: honestly, with a human event, and
                 # without pretending automated evidence produced it.
-                from ..blockers import human_event
+                from ..blockers import close_draft_pr_on_cancel, human_event
                 t.context = await store.record_cancel_reason(t.id, reason)
                 await store.save_events(t.id, [{
                     **human_event(
@@ -2459,6 +2459,7 @@ def task_cancel(task_id, reason):
                     "prior_cancel_reason": prior_reason,
                     "ts": time.time(),
                 }])
+                await close_draft_pr_on_cancel(store, t, reason=reason, config=config)
                 console.print(
                     f"[red]cancelled[/] {t.id[:8]} — reason: {reason} "
                     f"(was failed)")
@@ -2491,24 +2492,35 @@ def task_cancel(task_id, reason):
                 )
                 return
 
-            from ..blockers import human_event
+            from ..blockers import close_draft_pr_on_cancel, human_event
             prior_status = t.status
             prior_blocker = t.blocker if isinstance(t.blocker, dict) else None
             t.context = await store.record_cancel_reason(t.id, reason)
-            await store.clear_cancel_request(t.id)
+            # The stop flag raised above is NOT withdrawn here. This branch is
+            # the one where we could NOT confirm a server hard-stopped the
+            # attempt — `_server_owns_worker` returns False while `nh serve` is
+            # running (it binds no socket) and whenever the pidfile fallback
+            # misses — so an attempt may be live in another process right now.
+            # The cooperative column is the only signal that attempt can
+            # observe (`Orchestrator._pending_cancel` re-reads it while the
+            # task runs); clearing it exactly where it is load-bearing left a
+            # cancelled task holding a worker slot, spending tokens and opening
+            # its own PR. It is withdrawn by the attempt that honours it
+            # (`Orchestrator._honor_cancel`), by the server's `cancel_task`
+            # endpoint, and by `nh task retry` / `POST /retry` before requeue.
             await store.set_status(
                 t, TaskStatus.FAILED, validate=False, human_override=True,
                 event=human_event(
                     "cancel", prior_status=prior_status, prior_blocker=prior_blocker,
                     reason=reason, actor="cli"),
             )
+            await close_draft_pr_on_cancel(store, t, reason=reason, config=config)
             # Unconditional (unlike the API endpoint's mirror of this same
-            # helper, which is gated on `not stopped`): this branch only ever
-            # runs when there is NO live server-owned session to cancel — the
-            # `_server_owns_worker(...) and t.status in _ACTIVE_STATES` branch
-            # above already returned for that case. So there is no in-process
-            # `_run_attempt` unwind that could fire `task_ended` on its own;
-            # this direct write is the only place that ever will.
+            # helper, which is gated on `not stopped`): no attempt runs in
+            # THIS process, and an attempt live in another process honours
+            # the surviving flag through `_honor_cancel`, whose "cancelled"
+            # emit is deliberately not one of `_TASK_END_KINDS` — so this
+            # direct write is the only place that fires `task_ended` here.
             from .. import telemetry
             await telemetry.record_task_cancelled(store, t, config=config.data)
             console.print(f"[red]cancelled[/] {t.id[:8]} — reason: {reason}")
@@ -5216,13 +5228,13 @@ async def _approve_find_ready(store, config):
         base_hint = (t.context or {}).get("base_branch") or ""
         # `head_sha`, not the bare `branch` name: a PR branch usually has no
         # local ref in the approve checkout (only `origin/<branch>` after
-        # `fetch()` above, see `pr_watcher._base_tips`'s docstring) and
-        # `check_landability` -> `conflicting_paths` -> `refs_resolvable`
-        # does a plain `rev-parse --verify branch^{commit}` with no
-        # `origin/` fallback, so the bare name degrades to `state="unknown"`
-        # for exactly the remote-only branches this check exists to cover.
-        # `head_sha` is the same concrete commit `ref` was just resolved to
-        # above and is always resolvable once fetched.
+        # `fetch()` above, see `pr_watcher._base_tips`'s docstring). The sha
+        # pins the exact commit `ref` was just resolved to above, so the
+        # verdict is about the reviewed head and not whatever a later
+        # re-resolution might pick. (`conflicting_paths` now also falls back to
+        # `origin/<branch>` for a bare name, so a branch would resolve rather
+        # than degrade to `state="unknown"` — but the concrete sha is still the
+        # precise thing to ask landability about, and is always resolvable.)
         landability = await check_landability(t.repo_path, head_sha, base_hint=base_hint)
         ready.append(_ReadyTask(t, resolved.url, passed, total,
                                 _verifiers_advisory_note(rules), landability))
@@ -5280,10 +5292,10 @@ async def _approve_go_ready(config, assume_yes, land_one):
     annotated with its LIVE mergeability against its current base
     (`merge: clean|clean (derived)|CONFLICT|unknown`, evaluated fresh on
     every call — see `_approve_find_ready`/`vcs/landability.py`); with
-    `--yes`, land the non-conflicting ones one at a time through `land_one`
+    `--yes`, land the `clean`/`clean (derived)` ones one at a time via `land_one`
     (the same procedure a plain `nh approve <task_id>` uses), stopping at
-    the first hard failure. A task whose branch currently CONFLICTS with
-    its base is listed (never hidden) but is NOT handed to `land_one` —
+    the first hard failure. A task that CONFLICTS with its base, or whose
+    mergeability is unknown, is listed (never hidden) but NOT landed —
     nothing is rebased or auto-resolved on its behalf; it is printed as
     skipped so the operator sees it needs a rebase before re-running,
     instead of burning an approve attempt on a squash known to fail at the
@@ -5306,10 +5318,11 @@ async def _approve_go_ready(config, assume_yes, land_one):
             superseded_by[r.task.id] = await _superseding_successors(store, r.task.id)
 
         conflicted = [r for r in ready if r.landability.state == "conflict"]
+        unknown = [r for r in ready if r.landability.state not in {"clean", "derived", "conflict"}]
         superseded = [r for r in ready
-                      if r.landability.state != "conflict" and superseded_by[r.task.id]]
+                      if r.landability.state in {"clean", "derived"} and superseded_by[r.task.id]]
         landable = [r for r in ready
-                    if r.landability.state != "conflict" and not superseded_by[r.task.id]]
+                    if r.landability.state in {"clean", "derived"} and not superseded_by[r.task.id]]
 
         for r in ready:
             note = f" · {r.advisory}" if r.advisory else ""
@@ -5324,16 +5337,26 @@ async def _approve_go_ready(config, assume_yes, land_one):
             )
 
         if not assume_yes:
-            if conflicted or superseded:
-                console.print(
-                    f"\n{len(landable)} task(s) ready to land; "
-                    f"{len(conflicted)} task(s) pass the quality rules but "
-                    "do NOT merge into their current base right now — "
-                    "rebase before approving; "
-                    f"{len(superseded)} task(s) are superseded by a later "
-                    "follow-up task — approve those individually with "
-                    "--force-superseded if they should still land."
-                )
+            if conflicted or superseded or unknown:
+                msg = [f"\n{len(landable)} task(s) ready to land;"]
+                if conflicted:
+                    msg.append(
+                        f"{len(conflicted)} task(s) pass the quality rules but "
+                        "do NOT merge into their current base right now — "
+                        "rebase before approving;"
+                    )
+                if unknown:
+                    msg.append(
+                        f"{len(unknown)} task(s) have unknown mergeability "
+                        "and cannot be auto-landed;"
+                    )
+                if superseded:
+                    msg.append(
+                        f"{len(superseded)} task(s) are superseded by a later "
+                        "follow-up task — approve those individually with "
+                        "--force-superseded if they should still land."
+                    )
+                console.print(" ".join(msg).rstrip(";"))
                 if landable:
                     console.print(
                         "re-run with --yes to land the ready one(s) one at "
@@ -5341,7 +5364,7 @@ async def _approve_go_ready(config, assume_yes, land_one):
                     )
             else:
                 console.print(
-                    f"\n{len(ready)} task(s) merge-ready — re-run with "
+                    f"\n{len(landable)} task(s) merge-ready — re-run with "
                     "--yes to land them one at a time."
                 )
             return
@@ -5360,13 +5383,19 @@ async def _approve_go_ready(config, assume_yes, land_one):
         for r in ready:
             t, pr_url, passed, total, advisory = (
                 r.task, r.pr_url, r.rules_passed, r.rules_total, r.advisory)
-            if r.landability.state == "conflict":
-                console.print(
-                    f"[yellow]not landed[/] {t.id[:8]} — conflicts with "
-                    f"{r.landability.base_ref or 'its base'} in "
-                    f"{_format_conflict_paths(r.landability.conflicts)}; "
-                    "rebase and re-run"
-                )
+            if r.landability.state not in {"clean", "derived"}:
+                if r.landability.state == "conflict":
+                    console.print(
+                        f"[yellow]not landed[/] {t.id[:8]} — conflicts with "
+                        f"{r.landability.base_ref or 'its base'} in "
+                        f"{_format_conflict_paths(r.landability.conflicts)}; "
+                        "rebase and re-run"
+                    )
+                else:
+                    console.print(
+                        f"[yellow]not landed[/] {t.id[:8]} — mergeability is "
+                        f"{r.landability.state} (could not verify against base)"
+                    )
                 continue
             if superseded_by[t.id]:
                 names = ", ".join(s.id[:8] for s in superseded_by[t.id])
@@ -5433,6 +5462,17 @@ async def _approve_go_landed(config, task_id, landed_sha, justification, base_br
             f"{prior_note} on human assertion that content landed at "
             f"{landed_sha[:12]}{branch_note}. residue: {residue_text}"
         )
+        if t.repo_path:
+            try:
+                from ..vcs.changelog_gap import landing_warning_applies
+                if landing_warning_applies(Path(t.repo_path), landed_sha):
+                    console.print(
+                        f"[yellow]note:[/] {landed_sha[:12]} changes a user-visible "
+                        f"surface and touches no CHANGELOG.md. "
+                        f"Run `nh changelog-check` before the next release cut."
+                    )
+            except Exception:
+                pass  # a note only: a failing check never blocks the landing
 
 
 async def _approve_go_single(config, task_id, land_one, force_superseded=False):
@@ -5597,11 +5637,11 @@ async def _approve_go_single(config, task_id, land_one, force_superseded=False):
                    "TASK_ID. Combine with --yes to land the ones that are "
                    "both quality-ready and currently mergeable.")
 @click.option("--yes", "assume_yes", is_flag=True, default=False,
-              help="With --ready, land the non-conflicting listed tasks "
+              help="With --ready, land the listed tasks whose merge is clean or clean (derived) "
                    "sequentially through the same approve path as a plain "
                    "`nh approve <task_id>`, stopping at the first failure. "
-                   "A task whose branch currently conflicts with its base "
-                   "is listed but skipped — never auto-resolved or "
+                   "A task that conflicts with its base, or whose mergeability "
+                   "is unknown, is listed but skipped — never auto-resolved or "
                    "auto-rebased. Without --yes, --ready only lists — "
                    "nothing lands.")
 @click.option("--landed", "landed_sha", default=None,
@@ -6010,6 +6050,39 @@ def diff(task_id):
                 console.print(f"[red]git error:[/] {exc}")
 
     asyncio.run(_go())
+
+
+@cli.command("changelog-check")
+@click.argument("commit_range", required=False)
+@click.option("--repo", default=".", help="Git checkout to check (default: cwd).")
+def changelog_check(commit_range, repo):
+    """Commits that change a user-visible surface and touch no CHANGELOG.md.
+
+    Defaults to the range since the newest tag (or the whole history if
+    there are no tags). This does NOT decide whether a CHANGELOG bullet
+    covers a commit — that judgement call is for whoever writes the release
+    notes. It only surfaces the commits they should be looking at.
+    """
+    from ..vcs.changelog_gap import ChangelogCheckError, missing_changelog_commits
+    try:
+        gaps, description = missing_changelog_commits(Path(repo), commit_range)
+    except ChangelogCheckError as exc:
+        console.print(f"[bold red]error:[/] {exc}")
+        sys.exit(2)
+    if not gaps:
+        console.print(
+            f"no commit {description} changes a user-visible surface "
+            f"without a CHANGELOG.md entry"
+        )
+        sys.exit(0)
+    console.print(f"commits {description} missing a CHANGELOG.md touch:")
+    for gap in gaps:
+        console.print(f"  {gap.sha[:12]}  {gap.subject}")
+    console.print(
+        "[dim]these are inputs for whoever writes the release notes, not "
+        "proof any of them lacks a covering bullet.[/]"
+    )
+    sys.exit(1)
 
 
 @cli.command("review")
@@ -9048,7 +9121,9 @@ def _load_reviewer_recall_runner():
 @click.option("--reviewer-recall", is_flag=True,
              help="Score the fresh-context reviewer against the seeded-defect "
                   "corpus instead (SCRUM-29, docs/REVIEWER_RECALL_METHOD.md).")
-def bench_report(reviewer_recall: bool):
+@click.option("--mode", type=click.Choice(["diff-only", "gate"]), default="diff-only",
+              help="With --reviewer-recall: 'gate' scores the shipping gate (issue #436).")
+def bench_report(reviewer_recall: bool, mode: str):
     """Re-render docs/NORTH_STAR_BENCH.md from the latest saved results."""
     if reviewer_recall:
         config, _ = _bootstrap()
@@ -9056,14 +9131,12 @@ def bench_report(reviewer_recall: bool):
         # markup=False: the per-class breakdown is bracketed ("[logic 2/2, …]")
         # and rich would otherwise swallow it as a style tag.
         try:
-            text = module.run_and_report(repo_root, model=config.review_model)
-        except module.HeadlineRefusedError as exc:
-            # SCRUM-47's refusal is the correct outcome for a broken checkout —
-            # surface it as a clean refusal, not a traceback.
-            console.print(f"[red]recall headline refused:[/] {escape(str(exc))}")
-            sys.exit(1)
-        except module.TranscriptOverwriteRefused as exc:
-            console.print(f"[red]recall run refused:[/] {escape(str(exc))}")
+            text = module.run_and_report(repo_root, model=config.review_model, mode=mode,
+                                         config_data=config.data)
+        except (module.HeadlineRefusedError, module.TranscriptOverwriteRefused) as exc:
+            # A refusal (SCRUM-47, invalid instrument, day already written) is not a traceback.
+            what = "headline" if isinstance(exc, module.HeadlineRefusedError) else "run"
+            console.print(f"[red]recall {escape(what)} refused:[/] {escape(str(exc))}")
             sys.exit(1)
         console.print(text, markup=False)
         return

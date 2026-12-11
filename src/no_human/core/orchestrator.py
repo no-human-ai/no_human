@@ -36,15 +36,13 @@ from urllib.parse import quote as _url_quote
 
 from ..agent.advisory import advisory_backend
 from ..agent.backend import AgentEvent, CodingBackend, local_run_without_subscription, resolve_backend_name
-from ..agent.claude_backend import ClaudeBackend
 from ..agent.claude_backend import (
     TRANSPORT_DIAGNOSIS_MARKER as _TRANSPORT_BLOCKER_MARKER,
-    AgentEvent,
     ClaudeBackend,
     dewrap as _dewrap,
 )
 from ..agent.scope_guard import SCRATCH_DIR, is_agent_owned, is_outside_repo
-from ..agent.supervisor import SEND_BACK_UNREADABLE, SupervisorHook
+from ..agent.supervisor import SEND_BACK_UNREADABLE, SupervisorHook, review_continuity_send_back_lines
 from ..agent.verification_receipts import KINDS
 from ..blockers import (
     CONSUMED_HUMAN_PROVENANCE,
@@ -77,6 +75,7 @@ from ..blockers import (
     triage,
     user_pause_blocker,
 )
+from .. import capability_gap
 from ..ci.base import CIResult, HumanGatedCI
 from ..config import NO_HUMAN_HOME, active_auth_profile, ui_evidence_should_run, permission_mode
 from ..history.skills import discover_skills
@@ -143,6 +142,7 @@ from ..vcs import (
     promote_draft_pr,
 )
 from ..vcs import ci_rollup, pr_watcher
+from ..vcs.landability import check_landability
 from ..vcs.push_hook import refresh_protected_patterns
 from ..vcs.receipts import verify_pr_receipt
 from ..vcs.recut import already_recut, branch_stem, diverged_state, recut
@@ -619,10 +619,10 @@ def _summarize_tool_sig(tool: str, inp: dict) -> str:
 #: whose runner is a harness script read as making no progress to whichever
 #: guard still used the narrower set, so it was collapsed into this one.
 #: This is the closest cheap proxy the live event stream has for "a test
-#: result appeared": `tool_result` events never carry output text
+#: result appeared": a `tool_result`'s meta never carries output text
 #: (`claude_backend._exit_status`'s docstring — only size, and an exit code
-#: on failure, by design), so whether the run PASSED cannot be read from the
-#: stream at all. Running one of these commands is itself evidence the
+#: on failure, by design; `AgentEvent.output` is in-process, read only by the
+#: reviewer's coverage tracker), so PASSED is not read here. Running one is evidence the
 #: attempt is verifying, not just looking around.
 #:
 #: `node <script>` (task 0ab78498 attempt 1/2: `node /tmp/dcrace/harness.mjs`;
@@ -698,8 +698,8 @@ def _looks_like_test_run(command: str) -> bool:
 def _test_run_summary(meta: dict | None) -> str:
     """A human-readable, comparable outcome for one test-runner invocation.
 
-    Rendered from `tool_result` meta ALONE — the SDK never delivers output
-    text on the wire (`claude_backend._exit_status`'s docstring, by design,
+    Rendered from `tool_result` meta ALONE — output text never enters meta
+    (`claude_backend._exit_status`'s docstring, by design,
     so a printed credential is never captured): `exit_code` when a FAILED
     result states one, else ``ok``/``failed`` from `is_error`, plus
     `result_chars`. Two test-runner calls with the SAME outcome produce a
@@ -1709,10 +1709,18 @@ def _ci_failure_unrelated(ci_result: "CIResult", changed_files: list[str]) -> st
     overlap) — None routes into the bounded fix loop, so we never silently skip a
     failure that might be ours. Matching is by class/file stem, since CI reports
     test classes (``com.acme.analytics-export.AnalyticsExportE2EIT``) while the diff lists paths
-    (``.../AnalyticsExportE2EIT.java``)."""
+    (``.../AnalyticsExportE2EIT.java``).
+
+    Only a failure whose name IS a test id can be compared against the diff:
+    unless every failing result came from a test report (`is_test_case`, set
+    only by Jenkins' `_failing_tests`), return None. A job/check name
+    (GitHub Actions' ``Python``, a GitLab ``test-3.12``) names no file, so its
+    failure is never called unrelated (#429)."""
     failing = [j for j in ci_result.jobs if j.status == "failed"]
     if not failing or not changed_files:
         return None  # not enough evidence to attribute — fix-loop, don't skip
+    if not all(j.is_test_case for j in failing):
+        return None  # a job/check name, not a test id — fix-loop, don't skip
     # File stems from the diff (basename without extension), e.g.
     # ".../AnalyticsExportE2EIT.java" -> "analyticsexporte2eit".
     changed_stems = {
@@ -2163,6 +2171,7 @@ class Orchestrator:
     def emit(self, kind: str, text: str = "", **meta: Any) -> None:
         self._sink({"source": "orchestrator", "kind": kind, "text": text, **meta})
         self._telemetry_hook(kind, meta)
+        capability_gap.observe(self, kind, meta)
 
     def _emit_manifest_repairs(self, repaired: list[tuple[list[str], str]]) -> None:
         """Drain every ``on_repair(paths, note)`` call from one manifest
@@ -3781,6 +3790,20 @@ class Orchestrator:
             # whatever branch this worker happens to have active.
             sha, branch = prior["sha"], (prior.get("branch") or "")
             kept_prior = True
+        # A human's CANCEL wins over this park. `nh task cancel` leaves the
+        # flag raised when it cannot confirm a stop, and has already written
+        # FAILED + `cancel_reason`; `set_status` would refuse BLOCKED, but
+        # `update_task_columns` has no status guard and would stamp a
+        # USER_PAUSED blocker onto that cancelled row. Stop, keep the
+        # checkpoint above, retire the flag — and write nothing else.
+        stored = await self.store.get_task(task.id)
+        if (stored is not None and stored.status is TaskStatus.FAILED
+                and (stored.context or {}).get("cancel_reason")):
+            await self.store.clear_cancel_request(task.id)
+            self.emit("cancelled", f"stopped: task was cancelled ({reason})",
+                      status="failed")
+            return TaskOutcome(stored, status=TaskStatus.FAILED,
+                               detail=f"cancelled by operator: {reason}")
         prior_status = task.status
         prior_blocker = task.blocker if isinstance(task.blocker, dict) else None
         task.blocker = user_pause_blocker(
@@ -9765,8 +9788,8 @@ class Orchestrator:
         `docs/WINDOWS.md` directly and — by that test's own docstring — a
         `CITATION_TABLE` row cannot catch a drifted bare `file.py:LINE`
         citation there, so TESTING sees a doc this preflight cannot; but
-        `plan()` also flags any IN-WINDOW drift (`_locate_line_citation`
-        status `"drifted"`) as unfixed unless re-anchored, while TESTING's
+        `plan()` also flags any IN-WINDOW drift of a `symbol:line` row
+        (`_symbol_drift`) as unfixed unless re-anchored, while TESTING's
         own assertion only fails BEYOND `_CITATION_DRIFT_WINDOW` lines — so
         this preflight is stricter within the table's three docs than
         TESTING is. The two are incomparable, not one strictly inside the
@@ -11154,6 +11177,51 @@ class Orchestrator:
             return await self._fail_already_satisfied(
                 task, decision, attempt_id=attempt_id, attempt_n=attempt_n,
                 reviewed_sha=reviewed_sha, detail=detail)
+        # #304: a claim whose satisfying commit is NOT already on the ship ref
+        # is only approvable if its delivery LANDS. `_already_satisfied_subject`
+        # proved the commit is pushed, not that it merges — a re-claimed branch
+        # can be pushed yet conflict with a moved base, and parking that strands
+        # the task in "needs you" with nothing `nh approve --ready` can offer.
+        # `check_landability` here probes the default branch, which is what
+        # `land_task` actually merges onto (`vcs/approve_merge.py`), not
+        # `--ready`'s base_branch hint. Fail closed, but route by WHO can act:
+        # a real conflict is the coder's to re-cut; an undeterminable result is
+        # most often a host limit (git < 2.38 lacking `merge-tree --write-tree`),
+        # which no coder round can fix, so it escalates to a human.
+        if not subject_on_main:
+            landability = await check_landability(
+                str(repo.path), reviewed_sha, base_hint=(ship_ref or base or ""))
+            if landability.state == "conflict":
+                detail = (
+                    "already-satisfied claim refused: the delivery conflicts "
+                    f"with the current base — {landability.detail}. Re-cut the "
+                    "work onto the current base so approval has something to "
+                    "merge.")
+                self._emit_review(
+                    "already_satisfied_unlandable", detail,
+                    reviewed_sha=reviewed_sha, branch=branch or "",
+                    merge_state=landability.state, ship_ref=ship_ref,
+                )
+                decision = ReviewDecision(passed=False, checklist=[ChecklistItem(
+                    "already-satisfied delivery lands on the current base",
+                    False, detail, severity="high")])
+                return await self._fail_already_satisfied(
+                    task, decision, attempt_id=attempt_id, attempt_n=attempt_n,
+                    reviewed_sha=reviewed_sha, detail=detail)
+            if landability.state not in ("clean", "derived"):
+                detail = (
+                    "already-satisfied claim's commit is pushed but its "
+                    f"mergeability could not be determined ({landability.detail}); "
+                    "the claim was not reviewed. The cause is most often a host "
+                    "limit (git < 2.38 lacks `merge-tree --write-tree`): fix the "
+                    "named cause, then `nh reply` to retry.")
+                self._emit_review(
+                    "already_satisfied_landability_unknown", detail,
+                    reviewed_sha=reviewed_sha, branch=branch or "",
+                    merge_state=landability.state, ship_ref=ship_ref,
+                )
+                return await self._escalate(
+                    task, detail, repo=repo, branch=branch, goal=task.title)
         advisory_pass = False
         if self.reviewer is None:
             if not (self.config.get("reviewer") or {}).get("allow_advisory", False):
@@ -11221,9 +11289,24 @@ class Orchestrator:
         # unmatched rather than lying about what it reviewed.
         await self._conclude_review_round(task, decision, sha=reviewed_sha)
         await self._append_review_history(task, decision, commit_sha=reviewed_sha)
+        # Stamp the head this review-only round actually judged onto the
+        # attempt ROW too, not just `review_history` above. A PASS with a NULL
+        # `commit_sha` is invisible to every consumer keyed on the attempts
+        # table: `_send_back_resume_round`/`_land_no_changes_needed` match
+        # `commit_sha == head`, and `nh approve`/the API pass
+        # `latest_attempt_branch()["commit_sha"]` to `land_task` as
+        # `tested_commit_sha`, which `approve_merge._decide_gate` downgrades to
+        # the FULL post-merge gate when it is empty. This attempt opened no
+        # commit of its own, so there is nothing here to clobber.
+        # Fail closed, same contract as the `review_history` stamp above: an
+        # unresolvable head stamps NOTHING rather than a guessed or stale sha
+        # — an unstamped PASS stays unmergeable, which is the gate working.
+        stamped_fields: dict[str, Any] = {}
+        if (reviewed_sha or "").strip():
+            stamped_fields["commit_sha"] = reviewed_sha.strip()
         await self.store.update_attempt(
             attempt_id, review_checklist=decision.as_dict(), review_passed=1,
-            status="succeeded",
+            status="succeeded", **stamped_fields,
         )
         # This attempt opened no PR of its own (it is a zero-diff claim), but
         # the task may already have one from an earlier attempt or a draft —
@@ -11425,15 +11508,11 @@ class Orchestrator:
         raise into the pipeline.
         """
         from ..agent.advisory import advisory_backend
-        from ..blockers.challenge import (CHALLENGEABLE, build_challenge_prompt,
-                                          parse_challenge)
+        from ..blockers.challenge import (build_challenge_prompt, check_challenge_eligibility, parse_challenge)
         try:
-            if not (self.config.get("blockers") or {}).get("challenge", True):
-                return None
-            if blocker.category not in CHALLENGEABLE:
-                return None
-            ctx = task.context or {}
-            if ctx.get("blocker_challenged"):
+            skip = check_challenge_eligibility(self.config, blocker, task.context)
+            if skip:
+                self.emit("challenge_skipped", skip)
                 return None
             model = self.config.get("llm", {}).get(
                 "supervisor_model", "claude-sonnet-5")
@@ -11448,7 +11527,10 @@ class Orchestrator:
             # One challenge per task, spent whenever the check RAN and parsed —
             # external verdicts confirm honesty and must not be re-litigated
             # on the next blocker either.
+            if verdict is None:
+                self._advisory(f"blocker challenge parse miss: supervisor returned output that could not be parsed into a challenge verdict for {blocker.category.name}")
             if verdict is not None:
+                ctx = task.context or {}
                 ctx["blocker_challenged"] = True
                 ctx["challenged_blocker"] = blocker.to_dict()
                 written = {
@@ -12256,7 +12338,7 @@ class Orchestrator:
             lines.append("  Operator answers (binding — these settle what they address):")
             for ans in replies[-3:]:
                 lines.append(f"  - {ans[:400]}")
-        return "\n".join(lines)
+        return "\n".join(lines + review_continuity_send_back_lines(ctx.get("send_back_feedback")))
 
     def _review_history_records(self, task: Task) -> list[dict]:
         """Tolerant parse of ``task.context["review_history"]`` into a list
@@ -14477,28 +14559,10 @@ class Orchestrator:
     #
     # Retitling and closing are the only forge writes here, and only on a
     # draft this task itself opened and then abandoned — never on a delivered
-    # or human-reviewed PR (see the explicit `pr_delivered_url` guard below).
+    # or human-reviewed PR (see the delivered-PR guard in
+    # `blockers/cancel_pr_closeout.py`, which `_abandon_draft_pr` calls).
     # Neither merges, approves, nor un-drafts anything: constraint #2 binds
     # MERGE, not close, and remains untouched.
-    # 🔴 REASON-NEUTRAL, AND IT MUST STAY THAT WAY. This read "[ABANDONED —
-    # attempt failed review]", which `_raise_blocker` then stamped on EVERY
-    # escalated route regardless of why. On the CI-infra route the review has
-    # already PASSED (`_run_attempt`: draft -> review -> CI -> escalate, all
-    # before `_finalize`), so the title asserted a review failure that did not
-    # happen — on the one field a repo's PR list shows, in the branch whose
-    # whole purpose is to stop no_human claiming untrue things.
-    #
-    # WHY A CONSTANT AND NOT A PER-REASON PREFIX: the routes reaching
-    # `_abandon_draft_pr` are open-ended — ten blocker categories, plus
-    # `_open_draft_pr_for_review` retiring a draft when a revision moves to a
-    # new branch — and the only fact EVERY caller has actually established is
-    # that this draft did not become a delivered PR. Anything narrower is a
-    # claim the call site cannot guarantee, and a wrong mapping would just
-    # reintroduce this defect one route at a time. The real reason is already
-    # passed in as `reason` and rendered in the comment, which is the field
-    # with room to be precise.
-    _ABANDONED_TITLE_PREFIX = "[ABANDONED — not delivered] "
-
     # 🔴 THE ABANDON PATH NO LONGER POSTS A COMMENT AT ALL (refile of
     # 1dfed378): it retitles, then CLOSES. `Reason:` used to be a raw,
     # unfiltered, model-authored channel onto a PR — `blocker.
@@ -14512,9 +14576,9 @@ class Orchestrator:
     # on a watched PR reads as human feedback and re-wakes the task) is
     # discharged the same way. `reason`/`reason_from_agent` stay in the
     # signature: the reason still reaches the timeline/board/`nh blocked` via
-    # the `pr_draft_abandoned` event below, which is internal bookkeeping, not
-    # a forge write, so the provenance concern that drove the old attribution
-    # machinery does not apply there.
+    # the `pr_draft_abandoned` event the helper records, which is internal
+    # bookkeeping, not a forge write, so the provenance concern that drove the
+    # old attribution machinery does not apply there.
 
     async def _abandon_draft_pr(
         self, task: Task, reason: str, *, reason_from_agent: bool,
@@ -14523,79 +14587,27 @@ class Orchestrator:
         CLOSE it. Best-effort — closing is cleanup, never a gate.
 
         ``reason`` and ``reason_from_agent`` are kept for the call sites and
-        for the `pr_draft_abandoned` event emitted below, which carries the
+        for the `pr_draft_abandoned` event the helper emits, which carries the
         reason onto the timeline/board/`nh blocked`; neither reaches the forge
-        any more (see the comment above `_ABANDONED_TITLE_PREFIX` — the note
-        that used to render them there is gone).
+        any more (see the comment above this method — the note that used to
+        render them there is gone). The title prefix and its rationale live
+        with `_ABANDONED_TITLE_PREFIX` in `blockers/cancel_pr_closeout.py`.
 
         Bookkeeping happens even when the forge writes fail — the URL must
         leave `pr_draft_created` either way, or the next attempt would treat a
         stale draft as its own and rewrite a body it did not author.
         """
-        ctx = task.context or {}
-        url = str(ctx.get("pr_draft_created") or "").strip()
-        if not url:
-            return ""
-        # 🔴 NEVER RETITLE A DELIVERED PR. `_finalize` does not clear the draft
-        # slot — it only ever WRITES `pr_watch`/`pr_branch` alongside it — so
-        # after a successful delivery the draft slot and the live slot name the
-        # SAME pull request. A revision on that branch (`nh reject`, a PR
-        # comment) that then exhausts max_attempts walks
-        # `_escalate_exhausted` -> `_raise_blocker` -> here, and stamped
-        # "[ABANDONED — attempt failed review]" onto a human-reviewed PR
-        # sitting in AWAITING_APPROVAL — telling the reader it is not a
-        # delivered change while it still holds exactly the reviewed code,
-        # because the failed revision pushed nothing.
-        #
-        # `pr_watch`/`pr_branch` are written at ONE place (`_finalize`, after
-        # `open_pr` returned and the task moved to AWAITING_APPROVAL), so their
-        # presence is the durable record that a PR was delivered for a human.
-        # Either match is enough: the URL is the direct statement, and the
-        # branch survives a forge that spells the same MR's URL two ways. The
-        # asymmetry decides the OR — a guard that over-fires costs a dead draft
-        # its label, one that under-fires corrupts a live human-reviewed PR.
-        # Explicit discriminator first (criterion 3): written by `_finalize`
-        # at the one place delivery-for-review is established, so it cannot
-        # be derived from a title or inferred from any other slot.
-        delivered_explicit = str(ctx.get("pr_delivered_url") or "").strip()
-        if url and url == delivered_explicit:
-            self._advisory(
-                f"not abandoning {url}: it is the PR this task delivered for "
-                f"review, not a draft an attempt walked away from")
-            return ""
-        delivered_url = str(ctx.get("pr_watch") or "").strip()
-        delivered_branch = str(ctx.get("pr_branch") or "").strip()
-        draft_branch = str(ctx.get("pr_draft_branch") or "").strip()
-        if (url and url == delivered_url) or (
-                draft_branch and draft_branch == delivered_branch):
-            self._advisory(
-                f"not abandoning {url}: it is the PR this task delivered for "
-                f"review, not a draft an attempt walked away from")
-            return ""
-        if url.startswith("http"):
-            title = self._ABANDONED_TITLE_PREFIX + self._commit_message(task)
-            try:
-                from ..vcs.comment_poster import close_pr, set_pr_title
-                res = await asyncio.to_thread(set_pr_title, url, title)
-                if not res.get("ok"):
-                    self._advisory(
-                        f"could not retitle abandoned draft {url}: {res.get('error')}")
-                res = await asyncio.to_thread(close_pr, url)
-                if not res.get("ok"):
-                    self._advisory(
-                        f"could not close abandoned draft {url}: {res.get('error')}")
-            except Exception as exc:  # noqa: BLE001 — never fail an off-ramp on this
-                self._advisory(f"abandoning draft {url} failed: {exc}")
-        prior = [u for u in (ctx.get("abandoned_pr_urls") or []) if u]
-        if url not in prior:
-            prior.append(url)
-        ctx["abandoned_pr_urls"] = prior[-6:]
-        ctx.pop("pr_draft_created", None)
-        ctx.pop("pr_draft_branch", None)
-        task.context = ctx
-        await self.store.update_task(task)
-        self.emit("pr_draft_abandoned", f"{url} — {reason}", pr_url=url)
-        return url
+        from ..blockers.cancel_pr_closeout import close_draft_pr_on_cancel
+
+        return await close_draft_pr_on_cancel(
+            self.store,
+            task,
+            reason=reason,
+            reason_from_agent=reason_from_agent,
+            config=self.config,
+            on_advisory=self._advisory,
+            emit=self.emit,
+        )
 
     async def _open_draft_pr_for_review(
         self, task: Task, repo: GitRepo, branch: str, base: str | None,

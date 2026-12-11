@@ -45,6 +45,11 @@ changes nothing measurable, and the rule stays simple: every `.py` under
 `filename` attribute set to the offending path (via the `filename=` kwarg to
 `ast.parse`), rather than being caught and skipped. A file this scanner
 cannot parse must fail loudly, not vanish from coverage.
+
+The scanner itself (`scan_source`/`scan_tree`, and the `Entry` type they use)
+now lives in `src/no_human/testing/structural_budget.py`, imported below
+rather than defined here — see that module's docstring for why it had to
+move out of this test file.
 """
 
 from __future__ import annotations
@@ -53,20 +58,23 @@ import ast
 import re
 import textwrap
 import time
-from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
+from no_human.testing.structural_budget import (
+    MAX_FILE_LINES,
+    MAX_FUNCTION_CC,
+    MAX_FUNCTION_LINES,
+    scan_source,
+    scan_tree,
+)
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src" / "no_human"
 
-MAX_FUNCTION_LINES = 300
-MAX_FUNCTION_CC = 60
-MAX_FILE_LINES = 2500
-
 # Frozen at HEAD 2b2370f582f95465ba408c12224a511c6c74f692, 2026-08-26.
-# Measured with the scanner below; see the PR body for the full table.
+# Measured with the scanner (`scan_tree`); see the PR body for the full table.
 # 16 functions > 300 lines.
 #
 # LEDGER CONVENTION: each entry below records what was measured AT THAT
@@ -74,7 +82,9 @@ MAX_FILE_LINES = 2500
 # entry as matching/equalling the frozen value the row lands on -- later
 # entries are expected to move that same value further, which turns a true
 # sentence false without anyone editing it. `test_no_ledger_entry_claims_
-# equality_with_a_frozen_value` below enforces this.
+# equality_with_a_frozen_value` below enforces this. "The scanner below" in
+# older entries is the same `scan_tree`, defined further down this file
+# until it moved, unchanged, to `src/no_human/testing/structural_budget.py`.
 FROZEN_FUNCTION_LINES = {
     # 2099 -> 2108 (+9): PR #877 widens the tamper base to three-dot
     # origin/<base>...HEAD so a sanctioned merge isn't charged with main's own
@@ -407,7 +417,12 @@ FROZEN_FUNCTION_LINES = {
     # published report carries the same recorded-branch/HEAD-fallback
     # disclosure as the terminal (see the `bench_run` note above). Measured
     # on the merge result with the scanner below.
-    "eval/northstar_card.py:render_northstar_md": 333,
+    # 333 -> 340 (+7): unexpected-honest-stops judging surfaces in the
+    # published report — a new comment block plus an f-string line reporting
+    # `stops_judged_correct` of `stops_judged`, explicitly called out as NOT
+    # part of the success rate above it. Measured on this tree with the
+    # scanner below.
+    "eval/northstar_card.py:render_northstar_md": 340,
     "core/orchestrator.py:Orchestrator._reformat_summary_markdown": 327,
     "core/orchestrator.py:Orchestrator._generate_plan": 322,
     "core/orchestrator.py:Orchestrator._scan_leaf_blocks": 319,
@@ -1512,7 +1527,19 @@ FROZEN_FILE_LINES = {
     # named refusals on `ProtectedBranch`/`GitError`/a residual `ahead` —
     # plus the `relation_reason["ahead"]` map entry. Measured on this tree
     # with the scanner below.
-    "core/orchestrator.py": 25070,
+    # 25070 -> 25115 (+45): `_gate_already_satisfied` now gates an
+    # off-ship-ref claim on MERGEABILITY (`check_landability`) before parking
+    # it in AWAITING_APPROVAL (#304), plus the module-level `check_landability`
+    # import. A real CONFLICT sends the round back to the coder to re-cut; an
+    # UNDETERMINABLE result (most often a host that cannot run the merge
+    # check) escalates to a human instead of burning coder rounds. Measured on
+    # this tree with the scanner below.
+    # 25115 -> 25123 (+8, #429): `_ci_failure_unrelated` returns None unless
+    # every failing result is a test-report case (`JobResult.is_test_case`,
+    # set only by Jenkins' `_failing_tests`), so a job/check name such as a
+    # GitHub Actions "Python" job is never judged unrelated to the diff; the
+    # docstring says so. Measured on this tree with the scanner below.
+    "core/orchestrator.py": 25123,
 
     # +163: Codex account section in the Settings Account tab —
     # _codex_status_payload + endpoints (app.py) and the I4 AI-history repo
@@ -1729,7 +1756,24 @@ FROZEN_FILE_LINES = {
     # that runs the fresh-session reviewer and the tamper guard over the
     # current branch or a GitHub PR with no daemon, no server, and no Store).
     # Measured via `wc -l src/no_human/cli/commands.py` (agrees: 9250).
-    "cli/commands.py": 9250,
+    # 9250 -> 9267 (+17): `nh approve --ready` reports an unknown
+    # mergeability as its own not-landable category (summary line and the
+    # --yes skip message) instead of counting it as landable.
+    # 9267 -> 9269 (+2): #651 calls `close_draft_pr_on_cancel` from both
+    # `nh task cancel` branches (the cancel and the failed-task re-label), so
+    # a cancelled task's outstanding draft PR is retitled and closed.
+    # Measured on this tree with the scanner below.
+    # 9269 -> 9279 (+10): `nh task cancel`'s unconfirmed-stop branch no longer
+    # withdraws the stop flag it raised, so an attempt still running in
+    # another process can see it; the comments there now say who withdraws
+    # it and why that branch alone fires `task_ended`. Measured with
+    # `scan_tree` on the merged tree.
+    # 9279 -> 9323 (+44): the new `nh changelog-check` command (lists commits
+    # in a range that change a user-visible surface and touch no
+    # CHANGELOG.md, exits non-zero when any are found) plus a non-blocking
+    # note in `_approve_go_landed` naming it when the landed commit is such a
+    # gap in a repo that opts in. Measured with `scan_tree` on this tree.
+    "cli/commands.py": 9323,
     # api/app.py 5338 -> 5346 (+8): same budget-floor warning surfaced by
     # `send-back`/`reply` as `budget_warning` in the JSON response. Net cost
     # was trimmed from a naive +14 to +8 by computing `Bounds.from_config(...)`
@@ -1922,7 +1966,16 @@ FROZEN_FILE_LINES = {
     # and threading `registration_status` into the persisted onboarding
     # state and the response body. Measured on this tree with the scanner
     # below.
-    "api/app.py": 6366,
+    # 6366 -> 6378 (+12): #651 schedules `close_draft_pr_on_cancel` as a
+    # background task on the cancel and split endpoints (after the response
+    # and broadcast, so neither waits on the forge), plus the
+    # `BackgroundTasks` parameter and import. Measured on this tree with the
+    # scanner below.
+    # 6378 -> 6383 (+5, #222): the worker-status `healthy`
+    # flag now also drops when a per-tick lease refresh is currently failing
+    # (`lease_refresh_failed`), not only when the lease is terminally lost.
+    # Measured on this tree with the scanner below.
+    "api/app.py": 6383,
     # +51: W5 active-time phase writer (phase instrumentation).
     # +84: `list_escalations`/`list_review_fails`/`list_tamper_trips` — the
     # three new failure-signal sources the recurring learning harvest mines.
@@ -2127,7 +2180,16 @@ FROZEN_FILE_LINES = {
     # alongside RESEND_API_KEY_VAR. Measured on this tree with the scanner
     # below: actual 3689, which is what this entry froze at this point.
     # Later entries would move it further.
-    "config.py": 3689,
+    # 3689 -> 3718 (+29): the `capability_gap.*` defaults in DEFAULT_CONFIG
+    # (enabled=False, sink, dir, endpoint, max_lines, instance_pseudonym,
+    # synthetic) with their explanatory comments — config defaults live in
+    # DEFAULT_CONFIG, not in the module that reads them. Measured on this
+    # tree with the scanner below.
+    # 3718 -> 3726 (+8): `blockers.allow_comment_bot_authors` default plus
+    # its explanatory comment -- the opt-in that lets a named bot's
+    # comments/reviews count as human feedback despite `user.type ==
+    # "Bot"`. Measured on this tree with the scanner below.
+    "config.py": 3726,
     # +61: the tamper-adjudication one-bounded-retry contract (mechanical-
     # failure classification + the extracted `_review_tamper_adjudication`
     # helper that keeps `AdversarialReviewer.review` itself under the
@@ -2278,7 +2340,17 @@ FROZEN_FILE_LINES = {
     # the FROZEN_FUNCTION_LINES `_check_pr_conflict` entry above (the
     # whole-file delta equals that function's delta). Measured on this tree
     # with the scanner below.
-    "blockers/wake.py": 2763,
+    # 2763 -> 2783 (+20, #429): `_CI_INFRA_RE` gained the runner-acquisition
+    # outage sentence, anchored to the start of a line (re.M); the infra
+    # classifier scans EVERY failing check instead of failing[0]; and the
+    # send-back and escalation evidence use the link of the job whose log they
+    # show. Measured on this tree with the scanner below.
+    # 2783 -> 2822 (+39): `allow_comment_bot_authors` config read
+    # plus the new `_is_bot_comment` helper (and its precedence docstring)
+    # that treats `author_type == "Bot"` as a bot regardless of login
+    # suffix, with the allow-list as an opt-in escape; `_is_self_or_bot`
+    # now routes through it. Measured on this tree with the scanner below.
+    "blockers/wake.py": 2822,
     # +91: `_SCAN_WRAPPER_NAMES` + `_peel_scan_wrappers` — peels
     # timeout/xargs/nice/stdbuf (and siblings) for the scan-severity check
     # only, so a wrapped `find … -delete` in a denied compound classifies
@@ -2473,88 +2545,19 @@ FROZEN_FILE_LINES = {
     # additions. Measured on this tree with the scanner below: actual 3253,
     # which is what this entry froze at this point. Later entries would
     # move it further.
-    "core/scheduler.py": 3253,
+    # 3253 -> 3367 (+114, #222): `tick`'s per-tick lease refresh no longer
+    # latches `_lease_lost` on ANY exception. Only a proven
+    # `SiblingSchedulerRunning` takeover stays terminal; any other refresh
+    # failure sets a non-latching `_lease_refresh_failed` that the next
+    # successful refresh clears, reported by a `lease_refresh_failing` branch
+    # + field in `health_snapshot`. The outage stays bounded: `_claim_pool_lease`
+    # stamps `_lease_refreshed_at_mono`/`_lease_refreshed_at_wall` beside each
+    # heartbeat `ts` that lands, and a failing tick latches `_lease_lost` once
+    # the older of the two readings plus the poll interval reaches
+    # `_LEASE_REFRESH_TOLERANCE_S` (= `_HEARTBEAT_STALE_S` / 2), or at once
+    # with no landed write. Measured on this tree with the scanner below.
+    "core/scheduler.py": 3367,
 }
-
-
-@dataclass(frozen=True)
-class Entry:
-    key: str
-    lines: int
-    cc: int
-
-
-def _cyclomatic(fn: ast.AST) -> int:
-    """Cyclomatic complexity estimate for a function node. See module
-    docstring for the exact formula; `AsyncWith` is deliberately excluded."""
-    cc = 1
-    for node in ast.walk(fn):
-        if isinstance(
-            node,
-            (
-                ast.If,
-                ast.For,
-                ast.AsyncFor,
-                ast.While,
-                ast.ExceptHandler,
-                ast.With,
-                ast.IfExp,
-                ast.match_case,
-            ),
-        ):
-            cc += 1
-        elif isinstance(node, ast.BoolOp):
-            cc += len(node.values) - 1
-        elif isinstance(node, ast.comprehension):
-            cc += len(node.ifs)
-    return cc
-
-
-def _walk_defs(node: ast.AST, prefix: str, path_key: str, out: list[Entry]) -> None:
-    """Explicit recursive descent through ClassDef/FunctionDef/AsyncFunctionDef,
-    building dotted qualnames. NOT `ast.walk` — that loses nesting and would
-    collide e.g. two different classes' `_run` methods under one key."""
-    for child in ast.iter_child_nodes(node):
-        if isinstance(child, ast.ClassDef):
-            _walk_defs(child, f"{prefix}{child.name}.", path_key, out)
-        elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            qualname = f"{prefix}{child.name}"
-            lines = child.end_lineno - child.lineno + 1
-            out.append(Entry(f"{path_key}:{qualname}", lines, _cyclomatic(child)))
-            _walk_defs(child, f"{qualname}.", path_key, out)
-
-
-def scan_source(text: str, path: str) -> tuple[list[Entry], int]:
-    """Parse `text` (as if it were `path`) and return (every function Entry,
-    total line count of the file). Unfiltered — callers apply thresholds."""
-    tree = ast.parse(text, filename=path)
-    entries: list[Entry] = []
-    _walk_defs(tree, "", path, entries)
-    return entries, len(text.splitlines())
-
-
-def scan_tree(root: Path) -> tuple[dict[str, int], dict[str, int], dict[str, int], int, int]:
-    """Walk every `*.py` under `root` once. Returns three dicts of only the
-    OFFENDING entries (over their respective threshold) — function line
-    counts, function cc, file line counts — plus (total files scanned, total
-    functions scanned) for the fail-closed floor check."""
-    function_lines: dict[str, int] = {}
-    function_cc: dict[str, int] = {}
-    file_lines: dict[str, int] = {}
-    total_functions = 0
-    files = sorted(root.rglob("*.py"))
-    for path in files:
-        rel = path.relative_to(root).as_posix()
-        entries, lines = scan_source(path.read_text(encoding="utf-8"), rel)
-        total_functions += len(entries)
-        if lines > MAX_FILE_LINES:
-            file_lines[rel] = lines
-        for entry in entries:
-            if entry.lines > MAX_FUNCTION_LINES:
-                function_lines[entry.key] = entry.lines
-            if entry.cc > MAX_FUNCTION_CC:
-                function_cc[entry.key] = entry.cc
-    return function_lines, function_cc, file_lines, len(files), total_functions
 
 
 def offenders(
@@ -2597,6 +2600,32 @@ def scanned() -> tuple[dict[str, int], dict[str, int], dict[str, int], int, int]
 
 
 # ── fail-closed floors + baseline sanity ──────────────────────────────── #
+
+
+def test_the_scanner_is_defined_in_src_not_in_this_test_file():
+    """`scan_source`/`scan_tree` must live in the production module
+    (`src/no_human/vcs/budget_conflict.py::load_scanner` execs it in-process
+    to resolve a `FROZEN_*` merge conflict) and this test file must import
+    them rather than defining its own copy -- otherwise the resolver falls
+    back to exec-ing this whole file by path, `import pytest` and all."""
+    import no_human.testing.structural_budget as sb
+
+    assert hasattr(sb, "scan_tree")
+    assert hasattr(sb, "scan_source")
+    # the name used throughout this file IS the imported one, not a
+    # same-named shadow defined here.
+    assert scan_tree is sb.scan_tree
+    assert scan_source is sb.scan_source
+
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    module_level_defs = {
+        node.name
+        for node in ast.iter_child_nodes(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
+    assert "scan_tree" not in module_level_defs
+    assert "scan_source" not in module_level_defs
+    assert "Entry" not in module_level_defs
 
 
 def test_the_scanner_sees_the_whole_package(scanned):
