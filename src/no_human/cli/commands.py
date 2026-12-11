@@ -2446,7 +2446,7 @@ def task_cancel(task_id, reason):
                 # a re-labelling, recorded the same way `nh approve --landed`
                 # records an assertion: honestly, with a human event, and
                 # without pretending automated evidence produced it.
-                from ..blockers import human_event
+                from ..blockers import close_draft_pr_on_cancel, human_event
                 t.context = await store.record_cancel_reason(t.id, reason)
                 await store.save_events(t.id, [{
                     **human_event(
@@ -2459,6 +2459,7 @@ def task_cancel(task_id, reason):
                     "prior_cancel_reason": prior_reason,
                     "ts": time.time(),
                 }])
+                await close_draft_pr_on_cancel(store, t, reason=reason, config=config)
                 console.print(
                     f"[red]cancelled[/] {t.id[:8]} — reason: {reason} "
                     f"(was failed)")
@@ -2491,24 +2492,35 @@ def task_cancel(task_id, reason):
                 )
                 return
 
-            from ..blockers import human_event
+            from ..blockers import close_draft_pr_on_cancel, human_event
             prior_status = t.status
             prior_blocker = t.blocker if isinstance(t.blocker, dict) else None
             t.context = await store.record_cancel_reason(t.id, reason)
-            await store.clear_cancel_request(t.id)
+            # The stop flag raised above is NOT withdrawn here. This branch is
+            # the one where we could NOT confirm a server hard-stopped the
+            # attempt — `_server_owns_worker` returns False while `nh serve` is
+            # running (it binds no socket) and whenever the pidfile fallback
+            # misses — so an attempt may be live in another process right now.
+            # The cooperative column is the only signal that attempt can
+            # observe (`Orchestrator._pending_cancel` re-reads it while the
+            # task runs); clearing it exactly where it is load-bearing left a
+            # cancelled task holding a worker slot, spending tokens and opening
+            # its own PR. It is withdrawn by the attempt that honours it
+            # (`Orchestrator._honor_cancel`), by the server's `cancel_task`
+            # endpoint, and by `nh task retry` / `POST /retry` before requeue.
             await store.set_status(
                 t, TaskStatus.FAILED, validate=False, human_override=True,
                 event=human_event(
                     "cancel", prior_status=prior_status, prior_blocker=prior_blocker,
                     reason=reason, actor="cli"),
             )
+            await close_draft_pr_on_cancel(store, t, reason=reason, config=config)
             # Unconditional (unlike the API endpoint's mirror of this same
-            # helper, which is gated on `not stopped`): this branch only ever
-            # runs when there is NO live server-owned session to cancel — the
-            # `_server_owns_worker(...) and t.status in _ACTIVE_STATES` branch
-            # above already returned for that case. So there is no in-process
-            # `_run_attempt` unwind that could fire `task_ended` on its own;
-            # this direct write is the only place that ever will.
+            # helper, which is gated on `not stopped`): no attempt runs in
+            # THIS process, and an attempt live in another process honours
+            # the surviving flag through `_honor_cancel`, whose "cancelled"
+            # emit is deliberately not one of `_TASK_END_KINDS` — so this
+            # direct write is the only place that fires `task_ended` here.
             from .. import telemetry
             await telemetry.record_task_cancelled(store, t, config=config.data)
             console.print(f"[red]cancelled[/] {t.id[:8]} — reason: {reason}")
@@ -5216,13 +5228,13 @@ async def _approve_find_ready(store, config):
         base_hint = (t.context or {}).get("base_branch") or ""
         # `head_sha`, not the bare `branch` name: a PR branch usually has no
         # local ref in the approve checkout (only `origin/<branch>` after
-        # `fetch()` above, see `pr_watcher._base_tips`'s docstring) and
-        # `check_landability` -> `conflicting_paths` -> `refs_resolvable`
-        # does a plain `rev-parse --verify branch^{commit}` with no
-        # `origin/` fallback, so the bare name degrades to `state="unknown"`
-        # for exactly the remote-only branches this check exists to cover.
-        # `head_sha` is the same concrete commit `ref` was just resolved to
-        # above and is always resolvable once fetched.
+        # `fetch()` above, see `pr_watcher._base_tips`'s docstring). The sha
+        # pins the exact commit `ref` was just resolved to above, so the
+        # verdict is about the reviewed head and not whatever a later
+        # re-resolution might pick. (`conflicting_paths` now also falls back to
+        # `origin/<branch>` for a bare name, so a branch would resolve rather
+        # than degrade to `state="unknown"` — but the concrete sha is still the
+        # precise thing to ask landability about, and is always resolvable.)
         landability = await check_landability(t.repo_path, head_sha, base_hint=base_hint)
         ready.append(_ReadyTask(t, resolved.url, passed, total,
                                 _verifiers_advisory_note(rules), landability))
@@ -5450,6 +5462,17 @@ async def _approve_go_landed(config, task_id, landed_sha, justification, base_br
             f"{prior_note} on human assertion that content landed at "
             f"{landed_sha[:12]}{branch_note}. residue: {residue_text}"
         )
+        if t.repo_path:
+            try:
+                from ..vcs.changelog_gap import landing_warning_applies
+                if landing_warning_applies(Path(t.repo_path), landed_sha):
+                    console.print(
+                        f"[yellow]note:[/] {landed_sha[:12]} changes a user-visible "
+                        f"surface and touches no CHANGELOG.md. "
+                        f"Run `nh changelog-check` before the next release cut."
+                    )
+            except Exception:
+                pass  # a note only: a failing check never blocks the landing
 
 
 async def _approve_go_single(config, task_id, land_one, force_superseded=False):
@@ -6027,6 +6050,39 @@ def diff(task_id):
                 console.print(f"[red]git error:[/] {exc}")
 
     asyncio.run(_go())
+
+
+@cli.command("changelog-check")
+@click.argument("commit_range", required=False)
+@click.option("--repo", default=".", help="Git checkout to check (default: cwd).")
+def changelog_check(commit_range, repo):
+    """Commits that change a user-visible surface and touch no CHANGELOG.md.
+
+    Defaults to the range since the newest tag (or the whole history if
+    there are no tags). This does NOT decide whether a CHANGELOG bullet
+    covers a commit — that judgement call is for whoever writes the release
+    notes. It only surfaces the commits they should be looking at.
+    """
+    from ..vcs.changelog_gap import ChangelogCheckError, missing_changelog_commits
+    try:
+        gaps, description = missing_changelog_commits(Path(repo), commit_range)
+    except ChangelogCheckError as exc:
+        console.print(f"[bold red]error:[/] {exc}")
+        sys.exit(2)
+    if not gaps:
+        console.print(
+            f"no commit {description} changes a user-visible surface "
+            f"without a CHANGELOG.md entry"
+        )
+        sys.exit(0)
+    console.print(f"commits {description} missing a CHANGELOG.md touch:")
+    for gap in gaps:
+        console.print(f"  {gap.sha[:12]}  {gap.subject}")
+    console.print(
+        "[dim]these are inputs for whoever writes the release notes, not "
+        "proof any of them lacks a covering bullet.[/]"
+    )
+    sys.exit(1)
 
 
 @cli.command("review")
