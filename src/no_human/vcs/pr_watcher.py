@@ -36,6 +36,7 @@ class PrComment:
     line: int | None = None
     diff_hunk: str | None = None
     created_at: str = ""
+    author_type: str = ""      # GitHub user.type: "User" | "Bot" | "Organization"; "" = unknown
 
 
 @dataclass
@@ -174,18 +175,23 @@ async def fetch_github_pr_comments(
     ])
     if out:
         for c in json.loads(out):
-            if c.get("user", {}).get("login") == agent_login:
+            # GitHub sends `"user": null` for a deleted account — a *present*
+            # key with a null value, so `.get("user", {})` still returns None
+            # and `.get("login")` on that raises. `or {}` covers null too.
+            user = c.get("user") or {}
+            if user.get("login") == agent_login:
                 continue
             created = c.get("created_at", "")
             if since and created <= since:
                 continue
             comments.append(PrComment(
-                author=c.get("user", {}).get("login", "unknown"),
+                author=user.get("login", "unknown"),
                 body=c.get("body", ""),
                 path=c.get("path"),
                 line=c.get("original_line") or c.get("line"),
                 diff_hunk=c.get("diff_hunk"),
                 created_at=created,
+                author_type=user.get("type", ""),
             ))
 
     # 2. Issue comments (general PR comments)
@@ -196,15 +202,70 @@ async def fetch_github_pr_comments(
     ])
     if out:
         for c in json.loads(out):
-            if c.get("user", {}).get("login") == agent_login:
+            user = c.get("user") or {}
+            if user.get("login") == agent_login:
                 continue
             created = c.get("created_at", "")
             if since and created <= since:
                 continue
             comments.append(PrComment(
-                author=c.get("user", {}).get("login", "unknown"),
+                author=user.get("login", "unknown"),
                 body=c.get("body", ""),
                 created_at=created,
+                author_type=user.get("type", ""),
+            ))
+
+    # 3. Review summaries (the review object's own `body`). A review's line
+    # comments (block 1) are separate API objects from its summary; GitHub
+    # returns the SUMMARY only here, on `/pulls/{n}/reviews`, so a
+    # "Request changes" review whose feedback lives entirely in the summary
+    # is otherwise invisible.
+    #
+    # Full state set this endpoint returns, and the disposition of each:
+    #   APPROVED          - dropped: an approval body is praise, not a
+    #                        change request (explicit acceptance criterion).
+    #   CHANGES_REQUESTED - emitted when body non-empty. The bug this fixes.
+    #   COMMENTED         - emitted when body non-empty.
+    #   DISMISSED         - dropped: explicitly retracted by a maintainer, no
+    #                        longer a standing request.
+    #   PENDING           - dropped: only visible to its own author, and its
+    #                        `submitted_at` is null (falsy guard below covers it).
+    out = await _run_cli([
+        "gh", "api", *host_args,
+        f"repos/{repo}/pulls/{pr_number}/reviews",
+        "--paginate",
+    ])
+    if out:
+        for r in json.loads(out):
+            # Same null-user hazard as blocks 1/2 above: GitHub sends
+            # `"user": null` for a review whose author deleted their
+            # account, and `.get("user", {})` does not catch a present-but-
+            # null value, so `.get("login")` on it raises.
+            user = r.get("user") or {}
+            if user.get("login") == agent_login:
+                continue
+            state = (r.get("state") or "").upper()
+            if state not in ("CHANGES_REQUESTED", "COMMENTED"):
+                continue
+            body = r.get("body") or ""
+            if not body.strip():
+                continue
+            # Reviews carry no `created_at` — only `submitted_at` — so the
+            # freshness check (and downstream `created_at`-reading code in
+            # wake.py) must key off it. A `PENDING` draft has `submitted_at:
+            # null`, which this falsy guard also drops.
+            submitted = r.get("submitted_at") or ""
+            if not submitted:
+                continue
+            if since and submitted <= since:
+                continue
+            comments.append(PrComment(
+                author=user.get("login", "unknown"),
+                body=body,
+                path=None,
+                line=None,
+                created_at=submitted,
+                author_type=user.get("type", ""),
             ))
 
     return comments
@@ -1429,6 +1490,35 @@ async def _contained_at(repo_path: str, commit: str, branch: str) -> bool:
     return True
 
 
+async def _resolve_ref_or_commit(repo_path: str, ref: str) -> str:
+    """Resolve *ref* to a commit-ish git can parse in *repo_path*.
+
+    Checks *ref* verbatim first; that path runs no fetch. Only when it does
+    not resolve (a delivery branch absent locally, e.g. deleted after
+    landing) does it fetch ``refs/heads/<ref>`` from ``origin`` into
+    ``refs/remotes/origin/<ref>`` and return that tracking ref. If the fetch
+    fails, the tracking ref may be stale (the remote branch may have newer,
+    unlanded commits), so it is NOT used and *ref* is returned unchanged.
+    Returns *ref* unchanged whenever nothing resolves (fail-closed contract:
+    the caller's containment checks then report "not landed").
+    """
+    if not repo_path or not ref:
+        return ref
+    rc, sha = await _git_rc(repo_path, "rev-parse", "--verify", f"{ref}^{{commit}}")
+    if rc == 0 and sha:
+        return ref
+    # `origin` is hard-coded because it is GitRepo.push's default remote.
+    tracking = f"refs/remotes/origin/{ref}"
+    rc, _ = await _git_rc(repo_path, "fetch", "--quiet", "origin",
+                          f"+refs/heads/{ref}:{tracking}")
+    if rc != 0:
+        return ref
+    rc, sha = await _git_rc(repo_path, "rev-parse", "--verify", f"{tracking}^{{commit}}")
+    if rc == 0 and sha:
+        return tracking
+    return ref
+
+
 async def containment_residue(repo_path: str, commit: str, branch: str) -> list[str] | None:
     """Paths that keep ``branch`` from being contained at ``commit`` — the
     honest reason automated containment refused, exposed for the audit
@@ -1558,13 +1648,14 @@ async def branch_landed_commit(
         return None
     if landed_sha and await commit_is_ancestor(repo_path, landed_sha, base):
         return landed_sha
+    target = await _resolve_ref_or_commit(repo_path, branch)
     for tip in await _base_tips(repo_path, base):
         rc, tip_sha = await _git_rc(repo_path, "rev-parse", tip)
         if rc != 0 or not tip_sha:
             continue
-        if await _contained_at(repo_path, tip_sha, branch):
+        if await _contained_at(repo_path, tip_sha, target):
             return tip_sha
-        paths = await _branch_paths(repo_path, tip_sha, branch)
+        paths = await _branch_paths(repo_path, tip_sha, target)
         if not paths:
             continue  # cannot tell (None), or branch has nothing to filter on
         rc, out = await _git_rc(
@@ -1574,7 +1665,7 @@ async def branch_landed_commit(
             continue
         for candidate in out.splitlines():
             candidate = candidate.strip()
-            if candidate and await _contained_at(repo_path, candidate, branch):
+            if candidate and await _contained_at(repo_path, candidate, target):
                 return candidate
     return None
 
