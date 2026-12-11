@@ -1539,7 +1539,14 @@ FROZEN_FILE_LINES = {
     # set only by Jenkins' `_failing_tests`), so a job/check name such as a
     # GitHub Actions "Python" job is never judged unrelated to the diff; the
     # docstring says so. Measured on this tree with the scanner below.
-    "core/orchestrator.py": 25123,
+    # 25039 -> 25094 (+55, `len(Path(...).read_text().splitlines())` metric —
+    # `wc -l` reads 25091): task reviewer-worktree-shared-config-attribution
+    # — the `reviewer_worktree_environment_change` emit block in
+    # `_run_reviewer` (a shared `.git` config key-set change is disclosed,
+    # not charged to the reviewer) and the `_integrity_failure_detail`
+    # authorship-attribution fix (a `.git`-only delta no longer claims "the
+    # reviewer wrote" it). Measured on this tree with the scanner below.
+    "core/orchestrator.py": 25137,
 
     # +163: Codex account section in the Settings Account tab —
     # _codex_status_payload + endpoints (app.py) and the I4 AI-history repo
