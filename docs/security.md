@@ -162,11 +162,12 @@ named here.
   and line and quote the lines they are about. Same destination as the push.
 - **PR receipt and status polling** — `gh` / `glab` calls for the PR's head SHA
   and its mergeability (`vcs/pr_watcher.py:default_pr_state`, `vcs/receipts.py`), plus
-  `git fetch origin` (`vcs/git.py:GitRepo._have_remote_commit:1277`, `:GitRepo.fetch:1657`),
+  `git fetch origin` (`vcs/git.py:GitRepo._have_remote_commit:1277`, `:GitRepo.fetch:1657`,
+  and `vcs/pr_watcher.py:_resolve_ref_or_commit` for a delivery branch absent locally),
   while a task waits on CI or review.
   These read; they send only the identifiers of a PR you just created.
 - **`nh merge-stack run` calls `gh pr merge`** against your git host
-  (`cli/commands.py:merge_stack_run:3206`). This is *your* command, not the agent's — an agent
+  (`cli/commands.py:merge_stack_run:3218`). This is *your* command, not the agent's — an agent
   session's Bash is denied it for the spellings the rule models
   (`_LEXICAL_MERGE_STACK` in `agent/guard.py`, plus the argv check beside it),
   in both session modes; see §2 for the bound.
@@ -258,7 +259,7 @@ named here.
   and `CodexBackend._child_env()` — with an
   env-var mark that is inherited by every descendant of that session, no
   matter how it is invoked. `nh approve` and `nh merge-stack run`
-  (`_refuse_agent_gate_act`, `cli/commands.py:approve:5657`, `:merge_stack_run:3176`) refuse before
+  (`_refuse_agent_gate_act`, `cli/commands.py:approve:5680`, `:merge_stack_run:3188`) refuse before
   `_bootstrap` runs when the calling process carries that mark, and an HTTP
   middleware in `api/app.py` (`_refuse_marked_gate_acts`, by `_csp_header`)
   refuses
@@ -336,7 +337,7 @@ named here.
 - **The desktop app checks GitHub Releases at startup**, once a day
   (`desktop/main.mjs:checkForUpdates:270` → `desktop/updater.mjs:check:116`, called at startup from
   `desktop/main.mjs:gotLock:1141`, feed `provider: github, owner: no-human-ai, repo:
-  no_human` — `desktop/electron-builder.config.cjs:module.exports:457`). It never downloads on its own
+  no_human` — `desktop/electron-builder.config.cjs:module.exports:472`). It never downloads on its own
   (`autoDownload` is off, `desktop/updater.mjs:configure:68`). **This is a separate code
   path from the PyPI check above and neither `NH_NO_UPDATE_CHECK` nor
   `updates.enabled` exists in `desktop/` — those switches do not reach it.**
@@ -389,7 +390,7 @@ config key that turns it on and the default that keeps it off.
     as the request body (`ci/gitlab.py:GitLabCI._trigger:403`). It has no watch-only mode: if
     it is enabled, it triggers.
   - **Jenkins** (`ci.backend: "jenkins"`) reaches `ci.base_url` over `curl`
-    (`ci/jenkins.py:JenkinsCI._curl:306-335`). `ci.mode` defaults to **`watch`**, which only
+    (`ci/jenkins.py:JenkinsCI._curl:307-336`). `ci.mode` defaults to **`watch`**, which only
     polls `…/lastBuild/api/json`; **`ci.mode: "trigger"` is opt-in** and POSTs
     `…/buildWithParameters` with `ci.variables` in the query string
     (`ci/jenkins.py:JenkinsCI._run_once:154-169`). The same job API is used by the PR-image
@@ -490,7 +491,27 @@ config key that turns it on and the default that keeps it off.
   endpoint, which `_assert_write_allowed` enforces in code
   (`ci_action/github.py`). Model calls go out on the `credential` input you
   supply to the job, exactly like any other coder/reviewer session in this
-  document.
+  document. That comment `@`-mentions the pull request's author, sourced
+  *only* from the event payload's `pull_request.user.login` (never the diff
+  or the PR's own title/body, both attacker-controlled free text) and
+  validated against a login pattern before interpolation (`run._mention_for`,
+  `run._LOGIN_RE`) — ASCII alphanumeric, no leading/trailing hyphen, <= 39
+  chars, deliberately stricter than GitHub's actual login namespace rather
+  than a claim to restate it exactly; a login that fails validation, ends
+  in `[bot]`, or belongs to a user object whose `type` is `Bot`
+  (`run._author_login`) is never mentioned, with no placeholder text either. Findings
+  text quoted into the comment body (e.g. a tamper-guard reason derived from
+  a changed path) is never treated as a mention candidate either: every
+  free-text table cell escapes `@` so a diff-controlled string can never
+  render as a live GitHub notification. The file-path column is different:
+  it is wrapped in a backtick code span, and CommonMark treats backslash
+  escapes as inert inside a code span, so escaping `@` there would do
+  nothing (and would visibly corrupt ordinary paths like
+  `packages/@acme/ui/foo.test.ts`) — an intact span's `@` was never
+  mention-capable to begin with. What a diff-controlled path *can* do is
+  carry its own backtick to try to break out of the span; that column
+  neutralizes backtick runs instead, so the span can never be escaped and
+  the enclosed text — `@` included — stays inert.
 - **Welcome email (Resend).** Gated on an **environment variable**, not a
   config key: `_default_transport()` (`email/send.py`) constructs a
   `ResendTransport` only when `RESEND_API_KEY` is present in
