@@ -398,10 +398,10 @@ config key that turns it on and the default that keeps it off.
   - **CircleCI** (`ci.backend: "circleci"`) talks to
     `https://circleci.com/api/v2` with the `CIRCLECI_TOKEN` from
     `~/.no_human/.env`. `ci.mode` defaults to **`watch`** — a `GET` of the
-    pipeline your PR push already started (`ci/circleci.py:CircleCICI._latest_pipeline_for:169-180`).
+    pipeline your PR push already started (`ci/circleci.py:CircleCICI._latest_pipeline_for:175-186`).
     **`ci.mode: "trigger"` is opt-in** and sends a JSON POST
     `{"branch": "<your branch>"}` to `POST /project/<slug>/pipeline`
-    (`ci/circleci.py:CircleCICI._create_pipeline:182-186`).
+    (`ci/circleci.py:CircleCICI._create_pipeline:188-192`).
   - **GitHub / GHE check runs** (`ci.backend: "github_actions"` or
     `"ghe_checkruns"`) read status via `gh` and never write
     (`ci/ghe_checkruns.py`, `ci/github_actions.py`).
