@@ -210,7 +210,9 @@ jobs:
   inventory:
     name: File inventory
     if: ${{ !github.event.repository.private }}
-    runs-on: ubuntu-latest
+    # Pinned, not `ubuntu-latest`: the 3.9 step below needs a runner image that
+    # actions/python-versions still builds 3.9 for, and 26.04 is not one.
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -239,9 +241,9 @@ jobs:
       # repo so this job's own checkout is never rewritten.
       # 3.9 because it is the stock macOS interpreter, which is what makes it
       # the useful checkpoint. actions/python-versions publishes every 3.9 from
-      # 3.9.12 to 3.9.25 with a linux 24.04 build, and `"3.9"` resolves to the
-      # highest match, so this installs on ubuntu-latest instead of reddening a
-      # required check for an unrelated reason.
+      # 3.9.12 to 3.9.25 with a linux 24.04 build and none for 26.04, so this job
+      # pins ubuntu-24.04: when `ubuntu-latest` moved to 26.04, setup-python
+      # failed here and reddened a required check for an unrelated reason.
       - uses: actions/setup-python@v5
         id: oldest-python
         with:
