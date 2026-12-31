@@ -159,6 +159,7 @@ from .bounds import (
 from ..blockers.taxonomy import carried_checkpoint, carry_human_hold, resume_checkpoint
 from .complexity import is_trivial as _is_trivial
 from .db import AUX_USAGE_TIERS, Store
+from .diff_lines import changed_diff_lines
 from .infra_breaker import infra_breaker
 from .pricing import class_breakdown as _class_breakdown
 from .pricing import (
@@ -8138,11 +8139,8 @@ class Orchestrator:
                     "be evaluated")
             changed_lines = 0
             try:
-                for line in repo.diff(review_base).splitlines():
-                    if line.startswith(("+++", "---")):
-                        continue
-                    if line.startswith(("+", "-")):
-                        changed_lines += 1
+                changed_lines = sum(
+                    1 for _ in changed_diff_lines(repo.diff(review_base)))
             except Exception as exc:  # noqa: BLE001
                 changed_lines = 0
                 evidence_problems.append(

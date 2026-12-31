@@ -41,6 +41,7 @@ from enum import Enum
 from pathlib import Path
 
 from .complexity import review_must_be_unbounded
+from .diff_lines import changed_diff_lines
 
 #: Added + deleted lines, at or under this, is eligible for the single-turn
 #: gate. Mirrored by
@@ -214,11 +215,7 @@ def _content_guard_reason(diff_text: str) -> str | None:
     none of their FILE paths carry a guard token, only their function names
     do (review finding, task 37b27a3d: a path-only check never saw them).
     """
-    for line in diff_text.splitlines():
-        if line.startswith("+++") or line.startswith("---"):
-            continue
-        if not (line.startswith("+") or line.startswith("-")):
-            continue
+    for line in changed_diff_lines(diff_text):
         body = line[1:].casefold()
         for tok in _GUARD_TOKENS:
             if tok in body:

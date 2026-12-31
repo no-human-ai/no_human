@@ -23,6 +23,7 @@ import { clampAgentState, currentFunctionality, groupFunctionalities, laneAgentR
 import { agentSummary, taskSummary } from "./summaries.js";
 import { escalationLatencyLine } from "./escalationLatency.js";
 import { checkoutCommand } from "./checkoutCommand.js";
+import { classifyDiffLines } from "./diffLines.js";
 import { followUpSeed } from "./followUpSeed.js";
 import {
   PARKED_STATUSES, narrativeFor, chipsFor, milestonesFor, artifactsFor, sectionSummary, coarseStatus,
@@ -2665,11 +2666,12 @@ function extractHunk(diff, file, line) {
 function CommentHunk({ diff, file, line }) {
   const hunk = extractHunk(diff, file, line);
   if (!hunk) return null;
+  const classes = classifyDiffLines(hunk);
   return (
     <div className="ci-hunk">
       <pre className="diff-pre">
         {hunk.map((l, idx) => (
-          <div key={idx} className={`diff-line ${diffLineClass(l)}`}>{l || " "}</div>
+          <div key={idx} className={`diff-line ${classes[idx]}`}>{l || " "}</div>
         ))}
       </pre>
     </div>
@@ -3124,26 +3126,18 @@ function TestResultCard({ result }) {
 // Self-contained, offline diff renderer. A read-only unified diff doesn't need
 // a 5MB CDN-loaded editor — colorized monospace lines are lighter, work without
 // network, and match the operator-terminal aesthetic.
-function diffLineClass(line) {
-  if (line.startsWith("+++") || line.startsWith("---")) return "diff-file";
-  if (line.startsWith("@@")) return "diff-hunk";
-  if (line.startsWith("diff ") || line.startsWith("index ")) return "diff-meta";
-  if (line.startsWith("+")) return "diff-add";
-  if (line.startsWith("-")) return "diff-del";
-  return "diff-ctx";
-}
-
 function DiffTab({ diff }) {
   if (!diff) {
     return <div className="so-diff-empty">No diff available yet.</div>;
   }
   const lines = diff.split("\n");
+  const classes = classifyDiffLines(lines);
   return (
     // ph-no-capture: the diff renders the operator's code — never recorded.
     <div className="so-diff-wrap ph-no-capture" data-testid="diff-view">
       <pre className="diff-pre">
         {lines.map((line, i) => (
-          <div key={i} className={`diff-line ${diffLineClass(line)}`}>
+          <div key={i} className={`diff-line ${classes[i]}`}>
             {line || " "}
           </div>
         ))}
