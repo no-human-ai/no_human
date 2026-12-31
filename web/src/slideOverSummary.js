@@ -9,6 +9,7 @@
 import { approvedAtOf, supersededAtOf } from "./approvalState.js";
 import { routeTask } from "./boardLanes.js";
 import { fmtCost, fmtTokens, taskBurn, taskCost, pricingIsReal } from "./cost.js";
+import { classifyDiffLines } from "./diffLines.js";
 import { formatDuration } from "./formatDuration.js";
 import { httpPrUrl } from "./prUrl.js";
 import { pluralize } from "./pluralize.js";
@@ -429,16 +430,15 @@ function diffStats(diff) {
   const files = new Set();
   let added = 0;
   let removed = 0;
-  for (const line of diff.split("\n")) {
+  const lines = diff.split("\n");
+  const classes = classifyDiffLines(lines);
+  lines.forEach((line, i) => {
     if (line.startsWith("diff --git")) {
       const m = line.match(/diff --git a\/(.+?) b\//);
       if (m) files.add(m[1]);
-      continue;
-    }
-    if (line.startsWith("+++") || line.startsWith("---")) continue;
-    if (line.startsWith("+")) added++;
-    else if (line.startsWith("-")) removed++;
-  }
+    } else if (classes[i] === "diff-add") added++;
+    else if (classes[i] === "diff-del") removed++;
+  });
   const stats = { added, removed, files: files.size };
   _diffStatsCache = { diff, stats };
   return stats;
